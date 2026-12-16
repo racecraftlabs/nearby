@@ -38,6 +38,13 @@
 #import "connections/swift/NearbyCoreAdapter/Sources/Public/NearbyCoreAdapter/GNCPayloadDelegate.h"
 
 using ::nearby::ByteArray;
+#import "internal/platform/implementation/apple/Log/GNCConnectionDiagnostics.h"
+#import "connections/swift/NearbyCoreAdapter/Sources/Public/NearbyCoreAdapter/GNCDiagnosticListener.h"
+
+void GNCSetDiagnosticListener(void (^handler)(NSDictionary<NSString *, id> *)) {
+  GNCObserveDiagnostics(handler);
+}
+
 using ::nearby::connections::AdvertisingOptions;
 using ::nearby::connections::ConnectionListener;
 using ::nearby::connections::ConnectionOptions;
@@ -100,6 +107,22 @@ GNCStatus GNCStatusFromCppStatus(Status status) {
   }
 }
 
+static ResultListener DiagnosticResult(NSString *operation, NSString *stage,
+                                       void (^completionHandler)(NSError *)) {
+  const uint64_t token = GNCDiagnosticGeneration();
+  const auto start = token ? [NSProcessInfo processInfo].systemUptime : 0;
+  return [completionHandler, token, start, operation, stage](Status status) {
+    NSError *err = NSErrorFromCppStatus(status);
+    if (token) {
+      const auto ms = (NSInteger)(([NSProcessInfo processInfo].systemUptime - start) * 1000);
+      GNCRecordDiagnostic(token, operation, stage, err ? @"failure" : @"success",
+                          err ? @{@"errorCode" : @(err.code), @"durationMs" : @(ms)}
+                              : @{@"durationMs" : @(ms)});
+    }
+    if (completionHandler) completionHandler(err);
+  };
+}
+
 @interface GNCCoreAdapter () {
   std::unique_ptr<Core> _core;
   std::unique_ptr<ServiceControllerRouter> _serviceControllerRouter;
@@ -142,26 +165,35 @@ GNCStatus GNCStatusFromCppStatus(Status status) {
 
   AdvertisingOptions advertising_options = [advertisingOptions toCpp];
 
+  const uint64_t subscription = GNCDiagnosticGeneration();
   ConnectionListener listener;
+  listener.bandwidth_changed_cb = [subscription](const std::string &, auto medium) {
+    GNCRecordDiagnostic(subscription, @"bandwidth", @"medium", @"changed",
+                        @{@"medium" : @(static_cast<int>(medium))});
+  };
   listener.initiated_cb = ^(const std::string &endpoint_id, const ConnectionResponseInfo &info) {
     NSString *endpointID = @(endpoint_id.c_str());
     NSData *endpointInfo = [NSData dataWithBytes:info.remote_endpoint_info.data()
                                           length:info.remote_endpoint_info.size()];
     NSString *authenticationToken = @(info.authentication_token.c_str());
+    GNCRecordDiagnostic(subscription, @"connect", @"verification", @"started", nil);
     [delegate connectedToEndpoint:endpointID
                  withEndpointInfo:endpointInfo
               authenticationToken:authenticationToken];
   };
   listener.accepted_cb = ^(const std::string &endpoint_id) {
     NSString *endpointID = @(endpoint_id.c_str());
+    GNCRecordDiagnostic(subscription, @"connect", @"connection", @"success", nil);
     [delegate acceptedConnectionToEndpoint:endpointID];
   };
   listener.rejected_cb = ^(const std::string &endpoint_id, Status status) {
     NSString *endpointID = @(endpoint_id.c_str());
+    GNCRecordDiagnostic(subscription, @"connect", @"connection", @"declined", nil);
     [delegate rejectedConnectionToEndpoint:endpointID withStatus:GNCStatusFromCppStatus(status)];
   };
   listener.disconnected_cb = ^(const std::string &endpoint_id) {
     NSString *endpointID = @(endpoint_id.c_str());
+    GNCRecordDiagnostic(subscription, @"connect", @"connection", @"disconnected", nil);
     [delegate disconnectedFromEndpoint:endpointID];
   };
 
@@ -170,24 +202,14 @@ GNCStatus GNCStatusFromCppStatus(Status status) {
       ByteArray((const char *)endpointInfo.bytes, endpointInfo.length);
   connection_request_info.listener = std::move(listener);
 
-  ResultListener result = [completionHandler](Status status) {
-    NSError *err = NSErrorFromCppStatus(status);
-    if (completionHandler) {
-      completionHandler(err);
-    }
-  };
+  ResultListener result = DiagnosticResult(@"advertise", @"start", completionHandler);
 
   _core->StartAdvertising(service_id, advertising_options, connection_request_info,
                           std::move(result));
 }
 
 - (void)stopAdvertisingWithCompletionHandler:(void (^)(NSError *error))completionHandler {
-  ResultListener result = [completionHandler](Status status) {
-    NSError *err = NSErrorFromCppStatus(status);
-    if (completionHandler) {
-      completionHandler(err);
-    }
-  };
+  ResultListener result = DiagnosticResult(@"advertise", @"stop", completionHandler);
 
   _core->StopAdvertising(std::move(result));
 }
@@ -200,36 +222,29 @@ GNCStatus GNCStatusFromCppStatus(Status status) {
 
   DiscoveryOptions discovery_options = [discoveryOptions toCpp];
 
+  const uint64_t subscription = GNCDiagnosticGeneration();
   DiscoveryListener listener;
-  listener.endpoint_found_cb = [delegate](const std::string &endpoint_id,
+  listener.endpoint_found_cb = [delegate, subscription](const std::string &endpoint_id,
                                           const ByteArray &endpoint_info,
                                           const std::string &service_id) {
     NSString *endpointID = @(endpoint_id.c_str());
     NSData *info = [NSData dataWithBytes:endpoint_info.data() length:endpoint_info.size()];
+    GNCRecordDiagnostic(subscription, @"discover", @"endpoint", @"found", nil);
     [delegate foundEndpoint:endpointID withEndpointInfo:info];
   };
-  listener.endpoint_lost_cb = [delegate](const std::string &endpoint_id) {
+  listener.endpoint_lost_cb = [delegate, subscription](const std::string &endpoint_id) {
     NSString *endpointID = @(endpoint_id.c_str());
+    GNCRecordDiagnostic(subscription, @"discover", @"endpoint", @"lost", nil);
     [delegate lostEndpoint:endpointID];
   };
 
-  ResultListener result = [completionHandler](Status status) {
-    NSError *err = NSErrorFromCppStatus(status);
-    if (completionHandler) {
-      completionHandler(err);
-    }
-  };
+  ResultListener result = DiagnosticResult(@"discover", @"start", completionHandler);
 
   _core->StartDiscovery(service_id, discovery_options, std::move(listener), std::move(result));
 }
 
 - (void)stopDiscoveryWithCompletionHandler:(void (^)(NSError *error))completionHandler {
-  ResultListener result = [completionHandler](Status status) {
-    NSError *err = NSErrorFromCppStatus(status);
-    if (completionHandler) {
-      completionHandler(err);
-    }
-  };
+  ResultListener result = DiagnosticResult(@"discover", @"stop", completionHandler);
 
   _core->StopDiscovery(std::move(result));
 }
@@ -241,26 +256,35 @@ GNCStatus GNCStatusFromCppStatus(Status status) {
               withCompletionHandler:(void (^)(NSError *error))completionHandler {
   std::string endpoint_id = [endpointID cStringUsingEncoding:[NSString defaultCStringEncoding]];
 
+  const uint64_t subscription = GNCDiagnosticGeneration();
   ConnectionListener listener;
+  listener.bandwidth_changed_cb = [subscription](const std::string &, auto medium) {
+    GNCRecordDiagnostic(subscription, @"bandwidth", @"medium", @"changed",
+                        @{@"medium" : @(static_cast<int>(medium))});
+  };
   listener.initiated_cb = ^(const std::string &endpoint_id, const ConnectionResponseInfo &info) {
     NSString *endpointID = @(endpoint_id.c_str());
     NSData *endpointInfo = [NSData dataWithBytes:info.remote_endpoint_info.data()
                                           length:info.remote_endpoint_info.size()];
     NSString *authenticationToken = @(info.authentication_token.c_str());
+    GNCRecordDiagnostic(subscription, @"connect", @"verification", @"started", nil);
     [delegate connectedToEndpoint:endpointID
                  withEndpointInfo:endpointInfo
               authenticationToken:authenticationToken];
   };
   listener.accepted_cb = ^(const std::string &endpoint_id) {
     NSString *endpointID = @(endpoint_id.c_str());
+    GNCRecordDiagnostic(subscription, @"connect", @"connection", @"success", nil);
     [delegate acceptedConnectionToEndpoint:endpointID];
   };
   listener.rejected_cb = ^(const std::string &endpoint_id, Status status) {
     NSString *endpointID = @(endpoint_id.c_str());
+    GNCRecordDiagnostic(subscription, @"connect", @"connection", @"declined", nil);
     [delegate rejectedConnectionToEndpoint:endpointID withStatus:GNCStatusFromCppStatus(status)];
   };
   listener.disconnected_cb = ^(const std::string &endpoint_id) {
     NSString *endpointID = @(endpoint_id.c_str());
+    GNCRecordDiagnostic(subscription, @"connect", @"connection", @"disconnected", nil);
     [delegate disconnectedFromEndpoint:endpointID];
   };
 
@@ -271,12 +295,7 @@ GNCStatus GNCStatusFromCppStatus(Status status) {
 
   ConnectionOptions connection_options = [connectionOptions toCpp];
 
-  ResultListener result = [completionHandler](Status status) {
-    NSError *err = NSErrorFromCppStatus(status);
-    if (completionHandler) {
-      completionHandler(err);
-    }
-  };
+  ResultListener result = DiagnosticResult(@"connect", @"request", completionHandler);
 
   _core->RequestConnection(endpoint_id, connection_request_info, connection_options,
                            std::move(result));
@@ -287,27 +306,32 @@ GNCStatus GNCStatusFromCppStatus(Status status) {
                       withCompletionHandler:(void (^)(NSError *error))completionHandler {
   std::string endpoint_id = [endpointID cStringUsingEncoding:[NSString defaultCStringEncoding]];
 
+  const uint64_t subscription = GNCDiagnosticGeneration();
   PayloadListener listener;
-  listener.payload_cb = [delegate](absl::string_view endpoint_id, Payload payload) {
+  listener.payload_cb = [delegate, subscription](absl::string_view endpoint_id, Payload payload) {
     NSString *endpointID = @(std::string(endpoint_id).c_str());
     GNCPayload *gncPayload = [GNCPayload fromCpp:std::move(payload)];
+    GNCRecordDiagnostic(subscription, @"transfer", @"receive", @"started", nil);
     [delegate receivedPayload:gncPayload fromEndpoint:endpointID];
   };
-  listener.payload_progress_cb = [delegate](absl::string_view endpoint_id,
+  listener.payload_progress_cb = [delegate, subscription](absl::string_view endpoint_id,
                                             const PayloadProgressInfo &info) {
     NSString *endpointID = @(std::string(endpoint_id).c_str());
     GNCPayloadStatus status;
     switch (info.status) {
       case PayloadProgressInfo::Status::kSuccess:
+        GNCRecordDiagnostic(subscription, @"transfer", @"payload", @"success", nil);
         status = GNCPayloadStatusSuccess;
         break;
       case PayloadProgressInfo::Status::kFailure:
+        GNCRecordDiagnostic(subscription, @"transfer", @"payload", @"failure", nil);
         status = GNCPayloadStatusFailure;
         break;
       case PayloadProgressInfo::Status::kInProgress:
         status = GNCPayloadStatusInProgress;
         break;
       case PayloadProgressInfo::Status::kCanceled:
+        GNCRecordDiagnostic(subscription, @"transfer", @"payload", @"cancelled", nil);
         status = GNCPayloadStatusCanceled;
         break;
     }
@@ -318,12 +342,7 @@ GNCStatus GNCStatusFromCppStatus(Status status) {
                                     totalBytes:info.total_bytes];
   };
 
-  ResultListener result = [completionHandler](Status status) {
-    NSError *err = NSErrorFromCppStatus(status);
-    if (completionHandler) {
-      completionHandler(err);
-    }
-  };
+  ResultListener result = DiagnosticResult(@"connect", @"accept", completionHandler);
 
   _core->AcceptConnection(endpoint_id, std::move(listener), std::move(result));
 }
@@ -332,12 +351,7 @@ GNCStatus GNCStatusFromCppStatus(Status status) {
                       withCompletionHandler:(void (^)(NSError *error))completionHandler {
   std::string endpoint_id = [endpointID cStringUsingEncoding:[NSString defaultCStringEncoding]];
 
-  ResultListener result = [completionHandler](Status status) {
-    NSError *err = NSErrorFromCppStatus(status);
-    if (completionHandler) {
-      completionHandler(err);
-    }
-  };
+  ResultListener result = DiagnosticResult(@"connect", @"reject", completionHandler);
 
   _core->RejectConnection(endpoint_id, std::move(result));
 }
@@ -352,24 +366,14 @@ GNCStatus GNCStatusFromCppStatus(Status status) {
     endpoint_ids.push_back(endpoint_id);
   }
 
-  ResultListener result = [completionHandler](Status status) {
-    NSError *err = NSErrorFromCppStatus(status);
-    if (completionHandler) {
-      completionHandler(err);
-    }
-  };
+  ResultListener result = DiagnosticResult(@"transfer", @"send", completionHandler);
 
   _core->SendPayload(endpoint_ids, [payload toCpp], std::move(result));
 }
 
 - (void)cancelPayload:(int64_t)payloadID
     withCompletionHandler:(void (^)(NSError *error))completionHandler {
-  ResultListener result = [completionHandler](Status status) {
-    NSError *err = NSErrorFromCppStatus(status);
-    if (completionHandler) {
-      completionHandler(err);
-    }
-  };
+  ResultListener result = DiagnosticResult(@"transfer", @"cancel", completionHandler);
 
   _core->CancelPayload(payloadID, std::move(result));
 }
@@ -378,23 +382,13 @@ GNCStatus GNCStatusFromCppStatus(Status status) {
          withCompletionHandler:(void (^)(NSError *error))completionHandler {
   std::string endpoint_id = [endpointID cStringUsingEncoding:[NSString defaultCStringEncoding]];
 
-  ResultListener result = [completionHandler](Status status) {
-    NSError *err = NSErrorFromCppStatus(status);
-    if (completionHandler) {
-      completionHandler(err);
-    }
-  };
+  ResultListener result = DiagnosticResult(@"connect", @"disconnect", completionHandler);
 
   _core->DisconnectFromEndpoint(endpoint_id, std::move(result));
 }
 
 - (void)stopAllEndpointsWithCompletionHandler:(void (^)(NSError *error))completionHandler {
-  ResultListener result = [completionHandler](Status status) {
-    NSError *err = NSErrorFromCppStatus(status);
-    if (completionHandler) {
-      completionHandler(err);
-    }
-  };
+  ResultListener result = DiagnosticResult(@"lifecycle", @"stop", completionHandler);
   _core->StopAllEndpoints(std::move(result));
 }
 
@@ -402,12 +396,7 @@ GNCStatus GNCStatusFromCppStatus(Status status) {
            withCompletionHandler:(void (^)(NSError *error))completionHandler {
   std::string endpoint_id = [endpointID cStringUsingEncoding:[NSString defaultCStringEncoding]];
 
-  ResultListener result = [completionHandler](Status status) {
-    NSError *err = NSErrorFromCppStatus(status);
-    if (completionHandler) {
-      completionHandler(err);
-    }
-  };
+  ResultListener result = DiagnosticResult(@"bandwidth", @"upgrade", completionHandler);
 
   _core->InitiateBandwidthUpgrade(endpoint_id, std::move(result));
 }

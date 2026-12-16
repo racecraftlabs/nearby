@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#import "internal/platform/implementation/apple/Log/GNCConnectionDiagnostics.h"
 #import "internal/platform/implementation/apple/Mediums/BLE/Sockets/Source/Central/GNSCentralPeerManager.h"
 
 #import "internal/platform/implementation/apple/Log/GNCLogger.h"
@@ -93,6 +94,8 @@ static NSString *PeripheralStateString(CBPeripheralState state) {
 @property(nonatomic) NSArray<CBService *> *socketCandidates;
 @property(nonatomic) NSUInteger indexOfServiceToCheck;
 @property(nonatomic) NSError *rediscoveryError;
+@property(nonatomic) uint64_t diagnosticGeneration;
+@property(nonatomic) NSTimeInterval recoveryStart;
 @property(nonatomic) CBService *socketService;
 @property(nonatomic) CBCharacteristic *outgoingChar;
 @property(nonatomic) CBCharacteristic *incomingChar;
@@ -224,6 +227,7 @@ static NSString *PeripheralStateString(CBPeripheralState state) {
 #pragma mark - Private
 
 - (void)bleConnect {
+  _diagnosticGeneration = GNCDiagnosticGeneration();
   GNCLoggerInfo(@"BLE connection started.");
   _startConnectionTime = [NSDate date];
 
@@ -294,8 +298,18 @@ static NSString *PeripheralStateString(CBPeripheralState state) {
   }
 }
 
-- (void)disconnectingWithError:(NSError *)error {
+- (void)finishRediscovery:(BOOL)recovered {
+  if (!_rediscoveryError) return;
+  if (_diagnosticGeneration) {
+    NSInteger ms = ([NSProcessInfo processInfo].systemUptime - _recoveryStart) * 1000;
+    GNCRecordDiagnostic(_diagnosticGeneration, @"connect", @"ble_service_recovery",
+                        recovered ? @"recovered" : @"failure", @{@"durationMs" : @(ms)});
+  }
   _rediscoveryError = nil;
+}
+
+- (void)disconnectingWithError:(NSError *)error {
+  [self finishRediscovery:NO];
   _socketCandidates = nil;
   if (error) {
     GNCLoggerInfo(@"Disconnected with error: %@, peripheral: %@", error, _cbPeripheral);
@@ -320,7 +334,7 @@ static NSString *PeripheralStateString(CBPeripheralState state) {
 }
 
 - (void)bleDisconnected {
-  _rediscoveryError = nil;
+  [self finishRediscovery:NO];
   _socketCandidates = nil;
   GNCLoggerInfo(@"BLE Disconnected %@", _cbPeripheral);
   if (_cbPeripheral.state != CBPeripheralStateDisconnected) {
@@ -473,6 +487,8 @@ static NSString *PeripheralStateString(CBPeripheralState state) {
   _socketCandidates = nil;
   NSError *failure = GNSErrorWithCode(GNSErrorMissingCharacteristics);
   _rediscoveryError = failure;
+  _recoveryStart = [NSProcessInfo processInfo].systemUptime;
+  GNCRecordDiagnostic(_diagnosticGeneration, @"connect", @"ble_service_recovery", @"started", nil);
   __weak __typeof__(self) weakSelf = self;
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kServiceRediscoveryTimeout * NSEC_PER_SEC)),
                  _queue, ^{
@@ -520,6 +536,10 @@ static NSString *PeripheralStateString(CBPeripheralState state) {
       [candidates addObject:service];
     }
   }
+  if (_diagnosticGeneration) {
+    GNCRecordDiagnostic(_diagnosticGeneration, @"connect", @"ble_services", @"success",
+                        @{@"serviceCount" : @(candidates.count)});
+  }
   _socketCandidates = [candidates copy];
   _indexOfServiceToCheck = 0;
   _state = GNSCentralPeerManagerStateDiscoveringCharacteristic;
@@ -555,7 +575,7 @@ static NSString *PeripheralStateString(CBPeripheralState state) {
     }
     return;
   }
-  _rediscoveryError = nil;
+  [self finishRediscovery:YES];
   _socketCandidates = nil;
   [self setCharacteristicNotification];
 }

@@ -23,8 +23,8 @@ package(default_visibility = [
 
 objc_library(
     name = "GNCLogger",
-    srcs = ["GNCLogger.mm"],
-    hdrs = ["GNCLogger.h"],
+    srcs = ["GNCConnectionDiagnostics.m", "GNCLogger.mm"],
+    hdrs = ["GNCConnectionDiagnostics.h", "GNCLogger.h"],
     deps = [
         "//internal/platform:logging",
         "//third_party/apple_frameworks:Foundation",

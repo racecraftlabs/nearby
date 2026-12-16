@@ -17,6 +17,7 @@
 #import "GNCConnectionOptions.h"
 #import "GNCCoreAdapter.h"
 #import "GNCDiscoveryDelegate.h"
+#import "GNCDiagnosticListener.h"
 #import "GNCDiscoveryOptions.h"
 #import "GNCError.h"
 #import "GNCFlags.h"
