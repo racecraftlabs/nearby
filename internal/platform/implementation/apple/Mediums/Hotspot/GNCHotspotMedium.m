@@ -14,6 +14,7 @@
 
 #import "internal/platform/implementation/apple/Mediums/Hotspot/GNCHotspotMedium.h"
 
+#import "internal/platform/implementation/apple/Log/GNCConnectionDiagnostics.h"
 #import <CoreLocation/CoreLocation.h>
 #import <Foundation/Foundation.h>
 #import <Network/Network.h>
@@ -49,6 +50,15 @@ static const UInt8 kConnectionTimeoutInSeconds = 2;
 
 // An arbitrary timeout that should be pretty lenient.
 static const UInt8 kConnectionToHostTimeoutInSeconds = 10;
+
+// A negative deadline preserves SDK behaviour for clients that have not opted in.
+static NSTimeInterval promptDeadline = -1;
+
+void GNCSetHotspotPromptWindow(NSTimeInterval seconds) {
+  @synchronized([GNCHotspotMedium class]) {
+    promptDeadline = seconds > 0 ? NSProcessInfo.processInfo.systemUptime + seconds : 0;
+  }
+}
 
 @interface GNCHotspotMedium ()
 @property(nonatomic) CLLocationManager *locationManager;
@@ -88,6 +98,19 @@ static const UInt8 kConnectionToHostTimeoutInSeconds = 10;
   }
 
 #if TARGET_OS_IOS
+  UInt8 attempts = kMaxRetryCount;
+  uint64_t generation = GNCDiagnosticGeneration();
+  @synchronized([GNCHotspotMedium class]) {
+    if (promptDeadline >= 0) {
+      if (promptDeadline <= NSProcessInfo.processInfo.systemUptime) {
+        GNCRecordDiagnostic(generation, @"bandwidth", @"hotspot", @"suppressed", nil);
+        return NO;
+      }
+      promptDeadline = 0;
+      attempts = 1;
+    }
+  }
+  GNCRecordDiagnostic(generation, @"bandwidth", @"hotspot", @"started", nil);
   __block BOOL connected = NO;
   NEHotspotConfiguration *config = [[NEHotspotConfiguration alloc] initWithSSID:ssid
                                                                      passphrase:password
@@ -96,7 +119,7 @@ static const UInt8 kConnectionToHostTimeoutInSeconds = 10;
 
   dispatch_time_t timeout =
       dispatch_time(DISPATCH_TIME_NOW, kConnectionTimeoutInSeconds * NSEC_PER_SEC);
-  for (UInt8 i = 0; i < kMaxRetryCount; i++) {
+  for (UInt8 i = 0; i < attempts; i++) {
     dispatch_semaphore_t semaphore_internal = dispatch_semaphore_create(0);
     [[NEHotspotConfigurationManager sharedManager]
         applyConfiguration:config
@@ -104,13 +127,13 @@ static const UInt8 kConnectionToHostTimeoutInSeconds = 10;
            if (error) {
              if ([error.domain isEqualToString:NEHotspotConfigurationErrorDomain] &&
                  error.code == NEHotspotConfigurationErrorAlreadyAssociated) {
-               GNCLoggerInfo(@"Already connected to %@", ssid);
+               GNCLoggerInfo(@"Already connected to hotspot");
                connected = YES;
              } else {
-               GNCLoggerError(@"Failed to connect: %@ (%@)", ssid, error.localizedDescription);
+               GNCLoggerError(@"Hotspot connection failed (%ld)", (long)error.code);
              }
            } else {
-             GNCLoggerInfo(@"Successfully connected to %@", ssid);
+             GNCLoggerInfo(@"Connected to hotspot");
              connected = YES;
            }
            dispatch_semaphore_signal(semaphore_internal);
@@ -119,7 +142,7 @@ static const UInt8 kConnectionToHostTimeoutInSeconds = 10;
       // Timeout to connect to the hotspot. Technically, we should not reach here because the
       // completion handler will be called even if it times out. But adding this log for debugging
       // purpose.
-      GNCLoggerError(@"Connecting to %@ timeout in %d seconds", ssid, kConnectionTimeoutInSeconds);
+      GNCLoggerError(@"Hotspot timeout in %d seconds", kConnectionTimeoutInSeconds);
       break;
     }
 
@@ -135,9 +158,9 @@ static const UInt8 kConnectionToHostTimeoutInSeconds = 10;
     if (currentSSID == nil) {
       GNCLoggerInfo(@"Not able to get current SSID, assume connected");
     } else if ([currentSSID isEqualToString:ssid]) {
-      GNCLoggerDebug(@"Connected to %@ successfully", ssid);
+      GNCLoggerDebug(@"Hotspot verified");
     } else {
-      GNCLoggerError(@"Connected to wrong SSID: %@", currentSSID);
+      GNCLoggerError(@"Hotspot mismatch");
       connected = NO;  // Still not connected to the right SSID
     }
   }
@@ -146,6 +169,7 @@ static const UInt8 kConnectionToHostTimeoutInSeconds = 10;
   if (!connected) {
     [[NEHotspotConfigurationManager sharedManager] removeConfigurationForSSID:ssid];
   }
+  GNCRecordDiagnostic(generation, @"bandwidth", @"hotspot", connected ? @"success" : @"failure", nil);
   return connected;
 #elif TARGET_OS_OSX
   // MacOS treats access to Wi-Fi SSIDs and BSSIDs as location-sensitive information, so need to
@@ -198,7 +222,7 @@ static const UInt8 kConnectionToHostTimeoutInSeconds = 10;
     BOOL success = [wifiInterface associateToNetwork:bestNetwork password:password error:&error];
 
     if (success) {
-      GNCLoggerInfo(@"Successfully connected to %@", ssid);
+      GNCLoggerInfo(@"Connected to hotspot");
       return YES;
     } else {
       GNCLoggerError(@"Failed to connect to %@ at attempt %d. Error: %@", ssid, i, error);

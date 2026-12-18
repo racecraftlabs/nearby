@@ -17,6 +17,11 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+// Application events, separate from anonymous diagnostics. Pass nil to unsubscribe.
+void GNCSetMediumListener(void (^_Nullable handler)(NSString *_Nonnull, NSInteger));
+// An opt-in, process-wide prompt budget for the single active iOS Wi-Fi interface.
+// Zero suppresses all prompts. A positive lifetime permits at most one attempt.
+void GNCSetHotspotPromptWindow(NSTimeInterval seconds);
 void GNCSetDiagnosticListener(void (^_Nullable handler)(NSDictionary<NSString *, id> *_Nonnull));
 #ifdef __cplusplus
 }

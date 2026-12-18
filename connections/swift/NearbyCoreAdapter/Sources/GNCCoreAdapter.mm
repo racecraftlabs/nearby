@@ -41,6 +41,24 @@ using ::nearby::ByteArray;
 #import "internal/platform/implementation/apple/Log/GNCConnectionDiagnostics.h"
 #import "connections/swift/NearbyCoreAdapter/Sources/Public/NearbyCoreAdapter/GNCDiagnosticListener.h"
 
+static void (^mediumListener)(NSString *, NSInteger);
+
+void GNCSetMediumListener(void (^handler)(NSString *, NSInteger)) {
+  @synchronized([GNCCoreAdapter class]) {
+    mediumListener = [handler copy];
+  }
+}
+
+static void PublishMedium(uint64_t generation, const std::string &endpoint, NSInteger medium) {
+  NSString *peer = @(endpoint.c_str());
+  dispatch_async(dispatch_get_main_queue(), ^{
+    if (generation != GNCDiagnosticGeneration()) return;
+    void (^handler)(NSString *, NSInteger);
+    @synchronized([GNCCoreAdapter class]) { handler = mediumListener; }
+    if (handler) handler(peer, medium);
+  });
+}
+
 void GNCSetDiagnosticListener(void (^handler)(NSDictionary<NSString *, id> *)) {
   GNCObserveDiagnostics(handler);
 }
@@ -167,7 +185,8 @@ static ResultListener DiagnosticResult(NSString *operation, NSString *stage,
 
   const uint64_t subscription = GNCDiagnosticGeneration();
   ConnectionListener listener;
-  listener.bandwidth_changed_cb = [subscription](const std::string &, auto medium) {
+  listener.bandwidth_changed_cb = [subscription](const std::string &endpoint, auto medium) {
+    PublishMedium(subscription, endpoint, static_cast<NSInteger>(medium));
     GNCRecordDiagnostic(subscription, @"bandwidth", @"medium", @"changed",
                         @{@"medium" : @(static_cast<int>(medium))});
   };
@@ -258,7 +277,8 @@ static ResultListener DiagnosticResult(NSString *operation, NSString *stage,
 
   const uint64_t subscription = GNCDiagnosticGeneration();
   ConnectionListener listener;
-  listener.bandwidth_changed_cb = [subscription](const std::string &, auto medium) {
+  listener.bandwidth_changed_cb = [subscription](const std::string &endpoint, auto medium) {
+    PublishMedium(subscription, endpoint, static_cast<NSInteger>(medium));
     GNCRecordDiagnostic(subscription, @"bandwidth", @"medium", @"changed",
                         @{@"medium" : @(static_cast<int>(medium))});
   };
