@@ -72,7 +72,7 @@ constexpr auto kEnableDynamicRoleSwitch =
     flags::Flag<bool>(kConfigPackage, "45696452", false);
 // Enable/Disable GATT client disconnection.
 constexpr auto kEnableGattClientDisconnection =
-    flags::Flag<bool>(kConfigPackage, "45698964", false);
+    flags::Flag<bool>(kConfigPackage, "45698964", true);
 // Enable/Disable preferences for Nearby Connections.
 constexpr auto kEnableNearbyConnectionsPreferences =
     flags::Flag<bool>(kConfigPackage, "45732423", false);
